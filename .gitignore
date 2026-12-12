@@ -1,0 +1,24 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Generated at runtime (rebuild with notebooks 01 and 02)
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+logs/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
