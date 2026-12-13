@@ -1,3 +1,4 @@
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -6,6 +7,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+os.environ["UDAHUB_CHECKPOINT_DB"] = ":memory:"  # never touch real sessions
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentic import config  # noqa: E402
