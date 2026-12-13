@@ -4,15 +4,6 @@ UDA-Hub is a multi-agent customer support system built with LangGraph. It classi
 
 The design is documented in [agentic/design/architecture.md](agentic/design/architecture.md).
 
-## Status
-
-- [x] Project scaffold and architecture design
-- [x] Databases and knowledge base
-- [x] Tools (MCP server and retrieval)
-- [x] Agents and workflow
-- [x] Long-term memory and logging
-- [ ] End-to-end tests and demonstration
-
 ## Setup
 
 Requires Python 3.12. Run these from this `solution/` folder:
@@ -28,10 +19,11 @@ If your key was issued by Udacity/Vocareum, also set `OPENAI_BASE_URL` in `.env`
 
 ## Run
 
-Build the databases first by running these notebooks in order from this folder:
+Run these notebooks in order from this folder:
 
 1. `01_external_db_setup.ipynb` creates `data/external/cultpass.db` (CultPass customers, subscriptions, events and reservations).
 2. `02_core_db_setup.ipynb` creates `data/core/udahub.db` (account, users, tickets and the 19-article knowledge base).
+3. `03_agentic_app.ipynb` sends sample tickets through the system and shows each reply with the decisions behind it. It needs an API key and takes several minutes.
 
 Or from a terminal:
 
@@ -39,13 +31,14 @@ Or from a terminal:
 export JUPYTER_PREFER_ENV_PATH=1    # use this environment's kernel
 jupyter nbconvert --to notebook --execute --inplace 01_external_db_setup.ipynb
 jupyter nbconvert --to notebook --execute --inplace 02_core_db_setup.ipynb
+jupyter nbconvert --to notebook --execute --inplace 03_agentic_app.ipynb
 ```
 
-Neither notebook needs an API key. Running them again resets the data. The databases are not committed, and sample events are dated from the day you run notebook 01, so re-run it if the events are in the past.
+Notebooks 01 and 02 need no API key, and running them again resets the data. Notebook 03 works on temporary copies, so it changes nothing. The databases are not committed, and sample events are dated from the day you run notebook 01, so re-run it if the events are in the past.
 
 ### Chat with UDA-Hub
 
-Add your API key to `.env`, then use `03_agentic_app.ipynb`, or a terminal:
+After running notebooks 01 and 02:
 
 ```bash
 python -c "from agentic.workflow import orchestrator; from utils import chat_interface; chat_interface(orchestrator, 'demo-1', 'f556c0')"
@@ -77,6 +70,18 @@ python -m agentic.logbook event=tool_called tool=cancel_reservation
 | David Noir | `888fb2` | Blocked | Cancelled, Basic |
 | Eva Green | `f1f10d` | Normal | Cancelled, Basic |
 | Frank Ocean | `e6376d` | Normal | Paused, Premium |
+
+## What the demonstration shows
+
+| Section of `03_agentic_app.ipynb` | Content |
+|---|---|
+| 2 | Article search, confidence scores, and escalation when no article fits |
+| 3 | Tools called directly and by the agents: lookup, confirmed change, declined change, refund |
+| 4 | The same message routed differently by account status, ticket date and channel |
+| 5 | A stored preference and a returning problem changing later tickets |
+| 6 | Continuing and inspecting a session by `thread_id` |
+| 7 | Bad input, unclear messages, prompt injection, and tool and LLM outages |
+| 8, 9 | Log search, and the expected and actual outcome of every ticket |
 
 ## Test
 
