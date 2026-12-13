@@ -16,6 +16,7 @@ from fastmcp.client.transports import StdioTransport
 from agentic import config
 
 TIMEOUT_SECONDS = 30
+HIDDEN_FROM_LLM = {"user_id", "check_only"}  # set by code only
 
 
 def server_process() -> StdioTransport:
@@ -88,7 +89,7 @@ class CultPassClient:
         return result.structured_content
 
     def tool_schemas(self) -> list[dict]:
-        """Tool descriptions for the LLM. The customer ID is left out, so the LLM cannot choose it."""
+        """Tool descriptions for the LLM. Arguments that only code may set are left out."""
         with self._lock:
             self._connect()
             schemas = []
@@ -100,8 +101,8 @@ class CultPassClient:
                     "read_only": bool(tool.annotations and tool.annotations.read_only_hint),
                     "parameters": {
                         "type": "object",
-                        "properties": {k: v for k, v in parameters["properties"].items() if k != "user_id"},
-                        "required": [k for k in parameters.get("required", []) if k != "user_id"],
+                        "properties": {k: v for k, v in parameters["properties"].items() if k not in HIDDEN_FROM_LLM},
+                        "required": [k for k in parameters.get("required", []) if k not in HIDDEN_FROM_LLM],
                     },
                 })
             return schemas

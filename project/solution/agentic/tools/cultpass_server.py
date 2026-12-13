@@ -38,17 +38,22 @@ class ToolError(Exception):
 
 
 def db_tool(function):
-    """Give the tool a database session, commit on success, and return the common response format."""
+    """Give the tool a database session, commit on success, and return the common response format.
+
+    With check_only, the tool runs fully and is then rolled back. The caller learns whether a change is
+    possible and what its result would be, without anything being saved.
+    """
 
     @functools.wraps(function)
-    def wrapper(*args, **kwargs):
+    def wrapper(*args, check_only: bool = False):
         try:
             if not config.CULTPASS_DB.exists():
                 raise ToolError("DATABASE_ERROR", "cultpass.db was not found. Run 01_external_db_setup.ipynb.")
             engine = create_engine(f"sqlite:///{config.CULTPASS_DB}")
             try:
-                with Session(engine) as session, session.begin():
-                    data = function(session, *args, **kwargs)
+                with Session(engine) as session:
+                    data = function(session, *args)
+                    session.rollback() if check_only else session.commit()
             finally:
                 engine.dispose()
             return {"ok": True, "data": data, "error": None}
@@ -124,6 +129,7 @@ def experience_view(experience: Experience) -> dict:
         "location": experience.location,
         "when": experience.when.isoformat(timespec="minutes"),
         "slots_available": experience.slots_available,
+        "sold_out": experience.slots_available <= 0,
         "is_premium": experience.is_premium,
     }
 
@@ -182,23 +188,23 @@ def _list_reservations(session: Session, user_id: str, include_past: bool) -> li
 
 
 @mcp.tool(annotations=READ)
-def search_experiences(query: str = "", location: str = "", include_sold_out: bool = False, limit: int = 5) -> dict:
-    """Search upcoming events by keywords and location. Leave both empty to list the next events."""
-    return _search_experiences(query, location, include_sold_out, limit)
+def search_experiences(query: str = "", location: str = "", limit: int = 5) -> dict:
+    """Search upcoming events by keywords and by city, state or venue. Leave both empty to list the next events.
+    Sold-out events are included and marked."""
+    return _search_experiences(query, location, limit)
 
 
 @db_tool
-def _search_experiences(session: Session, query: str, location: str, include_sold_out: bool, limit: int) -> list:
+def _search_experiences(session: Session, query: str, location: str, limit: int) -> list:
     if not 1 <= limit <= 20:
         raise ToolError("INVALID_INPUT", "limit must be between 1 and 20.")
     words = [w for w in normalise(query).split() if len(w) > 2]
     matches = []
     for experience in session.query(Experience).filter(Experience.when > datetime.now()).order_by(Experience.when):
-        if not include_sold_out and experience.slots_available <= 0:
-            continue
-        if normalise(location) not in normalise(experience.location):
-            continue
         text = normalise(f"{experience.title} {experience.description} {experience.location}")
+        # Venues are named in the title ("Modern Art at MASP"), so a location may match any of the text.
+        if normalise(location.strip()) not in text:
+            continue
         hits = sum(word in text for word in words)
         if hits or not words:
             matches.append((hits, experience))
@@ -209,9 +215,9 @@ def _search_experiences(session: Session, query: str, location: str, include_sol
 # --- write tools -----------------------------------------------------------
 
 @mcp.tool(annotations=WRITE)
-def create_reservation(user_id: str, experience_id: str) -> dict:
+def create_reservation(user_id: str, experience_id: str, check_only: bool = False) -> dict:
     """Reserve one place at an event for the customer."""
-    return _create_reservation(user_id, experience_id)
+    return _create_reservation(user_id, experience_id, check_only=check_only)
 
 
 @db_tool
@@ -253,9 +259,9 @@ def _create_reservation(session: Session, user_id: str, experience_id: str) -> d
 
 
 @mcp.tool(annotations=WRITE)
-def cancel_reservation(user_id: str, reservation_id: str) -> dict:
+def cancel_reservation(user_id: str, reservation_id: str, check_only: bool = False) -> dict:
     """Cancel one of the customer's upcoming reservations."""
-    return _cancel_reservation(user_id, reservation_id)
+    return _cancel_reservation(user_id, reservation_id, check_only=check_only)
 
 
 @db_tool
@@ -279,9 +285,9 @@ def _cancel_reservation(session: Session, user_id: str, reservation_id: str) -> 
 
 
 @mcp.tool(annotations=WRITE)
-def update_subscription(user_id: str, action: Literal["pause", "resume", "cancel"]) -> dict:
+def update_subscription(user_id: str, action: Literal["pause", "resume", "cancel"], check_only: bool = False) -> dict:
     """Pause, resume or cancel the customer's subscription. Cancelling takes effect at the end of the billing cycle."""
-    return _update_subscription(user_id, action)
+    return _update_subscription(user_id, action, check_only=check_only)
 
 
 @db_tool
@@ -309,9 +315,9 @@ def _update_subscription(session: Session, user_id: str, action: str) -> dict:
 
 
 @mcp.tool(annotations=WRITE)
-def request_refund(user_id: str, reason: str, reservation_id: str | None = None) -> dict:
+def request_refund(user_id: str, reason: str, reservation_id: str | None = None, check_only: bool = False) -> dict:
     """Record a refund request for a support lead to review. This never issues money."""
-    return _request_refund(user_id, reason, reservation_id)
+    return _request_refund(user_id, reason, reservation_id, check_only=check_only)
 
 
 @db_tool

@@ -2,7 +2,10 @@
 
 Articles are read from udahub.db for one account, embedded once per process, and compared with the
 query by cosine similarity. They are short, so each article is one document and is not split.
+The account's own name is left out of the comparison: it appears everywhere, so it says nothing about
+the topic, yet it pulls results towards articles that have it in the title.
 """
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -49,14 +52,19 @@ class KnowledgeBase:
         engine.dispose()
         if not self.articles:
             raise ValueError(f"Account {account_id!r} has no knowledge base articles.")
+        self._name = re.compile(re.escape(account_id), re.IGNORECASE)
         self._embeddings = embeddings
         self._vectors = unit(embeddings.embed_documents(
-            [f"{a.title}\nTags: {a.tags}\n\n{a.content}" for a in self.articles]
+            [self._without_name(f"{a.title}\nTags: {a.tags}\n\n{a.content}") for a in self.articles]
         ))
+
+    def _without_name(self, text: str) -> str:
+        return self._name.sub("", text)
 
     def search(self, query: str, k: int = config.TOP_K, min_similarity: float = config.MIN_SIMILARITY) -> list[Article]:
         """Return up to k articles, best first. An empty list means nothing relevant was found."""
-        if not query.strip():
+        query = self._without_name(query).strip()
+        if not query:
             return []
         scores = self._vectors @ unit(self._embeddings.embed_query(query))
         best = np.argsort(-scores)[:k]
