@@ -55,6 +55,27 @@ def open_ticket(ticket_id: str, customer_id: str | None, channel: str, opened_at
         }
 
 
+def earlier_tickets(customer_id: str, exclude: str | None = None, limit: int = 5) -> list[dict]:
+    """A returning customer's earlier tickets with their conversations, newest first."""
+    with session_scope() as session:
+        tickets = (
+            session.query(Ticket).join(User)
+            .filter(User.account_id == config.ACCOUNT_ID, User.external_user_id == customer_id, Ticket.ticket_id != (exclude or ""))
+            .order_by(Ticket.created_at.desc()).limit(limit)
+        )
+        return [{
+            "ticket_id": t.ticket_id,
+            "date": t.created_at.date().isoformat(),
+            "channel": t.channel,
+            "issue": t.ticket_metadata.main_issue_type if t.ticket_metadata else None,
+            "status": t.ticket_metadata.status if t.ticket_metadata else None,
+            "messages": [
+                {"role": m.role.name, "content": m.content}
+                for m in sorted(t.messages, key=lambda m: m.created_at) if m.role != RoleEnum.system
+            ],
+        } for t in tickets]
+
+
 def add_message(ticket_id: str, role: str, content: str) -> None:
     with session_scope() as session:
         last = (
