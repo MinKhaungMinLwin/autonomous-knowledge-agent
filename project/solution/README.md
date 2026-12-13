@@ -7,7 +7,7 @@ The design is documented in [agentic/design/architecture.md](agentic/design/arch
 ## Status
 
 - [x] Project scaffold and architecture design
-- [ ] Databases and knowledge base
+- [x] Databases and knowledge base
 - [ ] Tools (MCP server and retrieval)
 - [ ] Agents and workflow
 - [ ] Long-term memory and logging
@@ -25,6 +25,46 @@ cp .env.example .env    # then add your OPENAI_API_KEY
 ```
 
 If your key was issued by Udacity/Vocareum, also set `OPENAI_BASE_URL` in `.env`.
+
+## Run
+
+Build the databases first by running these notebooks in order from this folder:
+
+1. `01_external_db_setup.ipynb` creates `data/external/cultpass.db` (CultPass customers, subscriptions, events and reservations).
+2. `02_core_db_setup.ipynb` creates `data/core/udahub.db` (account, users, tickets and the 19-article knowledge base).
+
+Or from a terminal:
+
+```bash
+export JUPYTER_PREFER_ENV_PATH=1    # use this environment's kernel
+jupyter nbconvert --to notebook --execute --inplace 01_external_db_setup.ipynb
+jupyter nbconvert --to notebook --execute --inplace 02_core_db_setup.ipynb
+```
+
+Neither notebook needs an API key. Running them again resets the data. The databases are not committed, and sample events are dated from the day you run notebook 01, so re-run it if the events are in the past.
+
+### Data added to the starter
+
+- **Knowledge base:** 15 articles on top of the 4 provided.
+- **Tables:** `refund_requests` (CultPass) and `customer_memories` (UDA-Hub, for long-term memory).
+- **Sample customers:**
+
+| Customer | ID | Account | Subscription |
+|---|---|---|---|
+| Alice Kingsley | `a4ab87` | Blocked | Active, Premium |
+| Bob Stone | `f556c0` | Normal, with an earlier ticket | Active, Premium |
+| Cathy Bloom | `88382b` | Normal | Active, Basic |
+| David Noir | `888fb2` | Blocked | Cancelled, Basic |
+| Eva Green | `f1f10d` | Normal | Cancelled, Basic |
+| Frank Ocean | `e6376d` | Normal | Paused, Premium |
+
+## Test
+
+```bash
+python -m pytest
+```
+
+`tests/test_data_setup.py` runs both setup notebooks on a temporary copy, then checks the tables, articles, topic coverage and sample scenarios. It does not touch your databases.
 
 ## Built with
 

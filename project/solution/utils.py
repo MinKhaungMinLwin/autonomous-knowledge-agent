@@ -1,8 +1,7 @@
 # reset_udahub.py
 import os
 from sqlalchemy import create_engine, Engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import declarative_base, sessionmaker
 from contextlib import contextmanager
 from langchain_core.messages import (
     SystemMessage,

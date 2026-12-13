@@ -87,3 +87,17 @@ class Reservation(Base):
     def __repr__(self):
         return f"<Reservation(reservation_id='{self.reservation_id}', user_id='{self.user_id}', experience_id='{self.experience_id}', status='{self.status}')>"
 
+
+class RefundRequest(Base):
+    """A refund waiting for a support lead. UDA-Hub records requests but never pays them."""
+    __tablename__ = "refund_requests"
+
+    refund_request_id = Column(String, primary_key=True)
+    user_id = Column(String, ForeignKey("users.user_id"), nullable=False)
+    reservation_id = Column(String, ForeignKey("reservations.reservation_id"), nullable=True)
+    reason = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="pending_approval")
+    created_at = Column(DateTime, default=func.now())
+
+    def __repr__(self):
+        return f"<RefundRequest(refund_request_id='{self.refund_request_id}', user_id='{self.user_id}', status='{self.status}')>"
