@@ -10,7 +10,7 @@ The design is documented in [agentic/design/architecture.md](agentic/design/arch
 - [x] Databases and knowledge base
 - [x] Tools (MCP server and retrieval)
 - [x] Agents and workflow
-- [ ] Long-term memory and logging
+- [x] Long-term memory and logging
 - [ ] End-to-end tests and demonstration
 
 ## Setup
@@ -53,6 +53,16 @@ python -c "from agentic.workflow import orchestrator; from utils import chat_int
 
 The arguments are the ticket ID and the customer ID from the table below. Reusing a ticket ID continues that conversation. Running notebook 02 again clears all saved conversations.
 
+### Inspect decisions
+
+Every decision is logged to `logs/udahub.jsonl` and can be searched by any field:
+
+```bash
+python -m agentic.logbook ticket_id=demo-1
+python -m agentic.logbook event=escalated
+python -m agentic.logbook event=tool_called tool=cancel_reservation
+```
+
 ### Data added to the starter
 
 - **Knowledge base:** 15 articles on top of the 4 provided.
@@ -80,7 +90,8 @@ python -m pytest -m live    # calls the real OpenAI API
 | `tests/test_data_setup.py` | Runs both setup notebooks on a temporary copy, then checks tables, articles, topic coverage and sample scenarios |
 | `tests/test_cultpass_tools.py` | Every CultPass tool through the MCP client: success, business rules, invalid input, access to other customers' data, and outages |
 | `tests/test_supervisor.py` | Every routing rule, and how priority is calculated |
-| `tests/test_workflow.py` | Full ticket runs with a scripted LLM: resolution, escalation, confirmed changes, session memory, privacy, bad input and failures |
+| `tests/test_workflow.py` | Full ticket runs with a scripted LLM: resolution, escalation, confirmed changes, session and long-term memory, logging, privacy, bad input and failures |
+| `tests/test_logbook.py` | Format and search of the decision log |
 | `tests/test_knowledge_search.py` | Article ranking, separation between accounts, empty results, and (live) real questions |
 
 Tests use temporary databases and never change yours.
