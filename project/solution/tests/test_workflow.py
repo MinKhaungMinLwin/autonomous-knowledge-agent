@@ -2,6 +2,7 @@
 import json
 
 import pytest
+from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import create_engine
@@ -12,10 +13,14 @@ from agentic.agents import knowledge, operations, session
 from agentic.agents.classifier import Classification
 from agentic.agents.escalation import FALLBACK_REPLY, Handoff
 from agentic.agents.knowledge import ArticleGrade
-from agentic.agents.resolver import NOTHING_CHANGED, PRIVATE_MESSAGE, Reply, Review
+from agentic.agents.memory import Notes
+from agentic.agents.resolver import NOTHING_CHANGED, PRIVATE_MESSAGE, Reply, Review, SmallTalkCheck, unsupported
+from agentic.logbook import search_logs
+from agentic.tools import memory_store
 from agentic.tools.cultpass_client import CultPassClient
 from agentic.tools.cultpass_server import mcp
 from agentic.tools.knowledge_search import Article
+from agentic.tools.ticket_store import earlier_tickets
 from agentic.workflow import build_graph
 from data.models import udahub
 from tests.test_supervisor import REQUEST
@@ -27,6 +32,17 @@ def call(name, **arguments):
     return AIMessage("", tool_calls=[{"name": name, "args": arguments, "id": name}])
 
 
+class TopicEmbeddings(Embeddings):
+    """Offline stand-in: texts about the same topic word point in the same direction."""
+    topics = ["crash", "samba", "museum", "weekend"]
+
+    def embed_query(self, text):
+        return [float(topic in text.lower()) for topic in self.topics] + [0.01]
+
+    def embed_documents(self, texts):
+        return [self.embed_query(text) for text in texts]
+
+
 class FakeLLM:
     """Answers from defaults. A test changes `labels`, `answers` or `tool_calls` for its scenario."""
 
@@ -35,7 +51,9 @@ class FakeLLM:
         self.answers = {
             ArticleGrade: {"reasoning": "", "useful_articles": [1], "coverage": "full"},
             Reply: {"message": "Here is your answer.", "asks_customer": False},
-            Review: {"asks_confirmation": True, "unsupported_statements": [], "groundedness": "full", "coverage": "full"},
+            Review: {"asks_confirmation": True, "checks": [{"sentence": 1, "kind": "fact", "evidence": "x", "supported": True}], "coverage": "full"},
+            SmallTalkCheck: {"claims_action": False},
+            Notes: {"resolution": "", "preference_quote": "", "new_preferences": [], "outdated_preferences": []},
             Handoff: {"summary": "Needs help.", "already_tried": [], "suggested_next_step": "Call.", "customer_reply": "Passed on."},
         }
         self.tool_calls = []
@@ -83,10 +101,12 @@ def hub(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def send(cultpass_db, hub, fake, monkeypatch):
+def send(cultpass_db, hub, fake, monkeypatch, tmp_path):
     client = CultPassClient(make_transport=lambda: mcp)
     for module in (operations, session):
         monkeypatch.setattr(module, "get_client", lambda: client)
+    monkeypatch.setattr(memory_store, "get_embeddings", TopicEmbeddings)
+    monkeypatch.setattr(config, "LOG_FILE", tmp_path / "log.jsonl")
     knowledge_base = type("FakeKnowledgeBase", (), {"search": lambda self, query: [ARTICLE]})()
     monkeypatch.setattr(knowledge, "get_knowledge_base", lambda: knowledge_base)
     graph = build_graph(InMemorySaver())
@@ -140,12 +160,28 @@ def test_blocked_account_goes_straight_to_a_person(send):
 
 def test_unsupported_reply_is_corrected_once(send, fake):
     good = fake.answers[Review]
-    bad = {**good, "groundedness": "partly", "unsupported_statements": ["It is free."]}
+    bad = {**good, "checks": [{"sentence": 1, "kind": "fact", "evidence": "", "supported": False}]}
     fake.answers[Review] = [bad, good]
     assert send("Question")["outcome"] == "resolved"
     fake.answers[Review] = [bad, bad]
     result = send("Question", thread="t2")
-    assert result["outcome"] == "escalated" and result["confidence"] == 0.5
+    assert result["outcome"] == "escalated" and result["confidence"] == 0.0
+
+
+def test_claiming_a_change_needs_a_successful_tool_call():
+    check = {"sentence": 1, "kind": "change_made", "evidence": "x", "supported": True}  # the LLM was fooled
+    review = Review(checks=[check], asks_confirmation=False, coverage="full")
+    done = {"tool": "cancel_reservation", "result": {"ok": True}}
+    only_checked = {"tool": "check cancel_reservation", "result": {"ok": True}}
+    assert unsupported(review, "I cancelled it.", []) == ["I cancelled it."]
+    assert unsupported(review, "I cancelled it.", [only_checked]) == ["I cancelled it."]
+    assert unsupported(review, "I cancelled it.", [done]) == []
+
+
+def test_sentence_without_a_verdict_is_not_trusted():
+    check = {"sentence": 1, "kind": "fact", "evidence": "x", "supported": True}
+    review = Review(checks=[check], asks_confirmation=False, coverage="full")
+    assert unsupported(review, "It opens at 9. It is free!", []) == ["It is free!"]
 
 
 def test_escalated_ticket_stays_escalated(send, hub):
@@ -219,8 +255,15 @@ def test_prepared_change_always_ends_in_a_question(send, fake):
     assert "Shall I go ahead?" in prepare_cancellation(send, fake)["messages"][-1].text
 
 
+def test_rejected_reply_about_a_change_falls_back_to_a_fixed_question(send, fake):
+    fake.answers[Review]["checks"] = [{"sentence": 1, "kind": "fact", "evidence": "", "supported": False}]
+    result = prepare_cancellation(send, fake)
+    assert result["outcome"] == "awaiting_customer" and result["pending_action"]
+    assert "Museum Visit" in result["messages"][-1].text and "Shall I go ahead?" in result["messages"][-1].text
+
+
 def test_small_talk_cannot_claim_an_action(send, fake):
-    fake.answers[Review]["unsupported_statements"] = ["I cancelled it."]
+    fake.answers[SmallTalkCheck] = {"claims_action": True}
     assert send("ok", labels={"message_type": "small_talk"})["messages"][-1].text == NOTHING_CHANGED
 
 
@@ -259,6 +302,121 @@ def test_public_channel_reveals_no_account_data(send, fake):
     assert result["messages"][-1].text == PRIVATE_MESSAGE
     send("Can I bring a guest?", thread="t2", channel="social")
     assert "get_customer_profile" not in [c for schema, c in fake.asked if schema is Reply][-1]
+
+
+# --- long-term memory ---
+
+def note(fake, resolution="", quote="", preferences=(), outdated=()):
+    fake.answers[Notes] = {
+        "resolution": resolution, "preference_quote": quote,
+        "new_preferences": list(preferences), "outdated_preferences": list(outdated),
+    }
+
+
+def contents(result):
+    return [m["content"] for m in result["memories"]]
+
+
+def test_past_issue_is_recalled_on_a_new_ticket_when_related(send, fake):
+    note(fake, resolution="The app had a crash, reinstalling was advised.")
+    send("The app crashes")
+    note(fake)
+    assert contents(send("Another crash", thread="t2")) == ["The app had a crash, reinstalling was advised."]
+    assert contents(send("Any museum visits?", thread="t3")) == []
+    assert contents(send("My app has a crash", thread="t4", customer="basic")) == []  # somebody else
+
+
+def test_returning_problem_goes_to_a_person(send, fake):
+    repeat = {"category": "technical", "repeat_issue": True}
+    note(fake, resolution="The app had a crash, reinstalling was advised.")
+    assert send("The app has a crash", labels=repeat)["outcome"] == "resolved"  # nothing known yet
+    result = send("Crash again", thread="t2", labels=repeat)
+    assert result["outcome"] == "escalated" and result["route_rule"] == 9
+    assert result["handoff"]["known_from_earlier_tickets"] == ["The app had a crash, reinstalling was advised."]
+    assert [t["ticket_id"] for t in result["handoff"]["earlier_tickets"]] == ["t1"]
+
+
+def test_one_note_per_ticket(send, fake, hub):
+    note(fake, resolution="First version.")
+    send("Question")
+    note(fake, resolution="Final version.")
+    send("More detail")
+    assert hub("select content from customer_memories") == [("Final version.",)]
+
+
+def test_preference_is_kept_and_reaches_the_agents(send, fake):
+    note(fake, quote="I love samba", preferences=["Likes samba"])
+    send("I love samba, by the way", labels={"message_type": "small_talk"})
+    note(fake)
+    send("Suggest an event", thread="t2", labels={"intent": "find_events"})
+    assert "Likes samba" in fake.tool_prompt
+    assert "Likes samba" in [c for schema, c in fake.asked if schema is Reply][-1]
+
+
+def test_preference_can_change(send, fake, hub):
+    note(fake, quote="weekends suit me", preferences=["Prefers weekend events"])
+    send("weekends suit me")
+    note(fake, quote="weekdays suit me now", preferences=["Prefers weekday events"], outdated=[1])
+    send("weekdays suit me now", thread="t2")
+    assert hub("select content from customer_memories") == [("Prefers weekday events",)]
+
+
+@pytest.mark.parametrize("quote", ["", "Anything in Rio?", "I adore opera"])
+def test_preference_needs_the_customers_own_statement(send, fake, hub, quote):
+    note(fake, quote=quote, preferences=["Likes Rio"])
+    send("Anything in Rio?")
+    assert hub("select count(*) from customer_memories") == [(0,)]
+
+
+def test_memories_are_not_used_in_public(send, fake):
+    note(fake, quote="I love samba", preferences=["Likes samba"])
+    send("I love samba")
+    send("Suggest an event", thread="t2", channel="social", labels={"intent": "find_events"})
+    assert "Likes samba" not in fake.tool_prompt
+
+
+def test_memory_outage_does_not_stop_the_ticket(send, monkeypatch, fake):
+    def broken():
+        raise ConnectionError("no embeddings")
+    note(fake, resolution="Something happened.")
+    monkeypatch.setattr(memory_store, "get_embeddings", broken)
+    assert send("Question")["outcome"] == "resolved"
+    assert search_logs(event="error", agent="finalize")
+
+
+def test_full_conversation_history_is_available(send):
+    send("What's in my plan?")
+    history = earlier_tickets("premium")
+    assert [m["role"] for m in history[0]["messages"]] == ["user", "ai"]
+    assert history[0]["status"] == "resolved"
+    assert earlier_tickets("basic") == []
+
+
+# --- decision log ---
+
+def test_log_tells_the_whole_story(send, fake):
+    fake.tool_calls = [call("list_reservations")]
+    send("What have I booked?", labels={"intent": "account_lookup"})
+    events = [e["event"] for e in search_logs(ticket_id="t1")]
+    assert events[0] == "ticket_received" and events[-1] == "ticket_closed"
+    assert {"classified", "routed", "knowledge_retrieved", "tool_called", "reply_drafted"} <= set(events)
+    assert search_logs(event="tool_called")[0]["tool"] == "list_reservations"
+    assert all(e["reason"] and e["rule"] for e in search_logs(event="routed"))
+
+
+def test_log_records_escalations_errors_and_rejections(send, fake):
+    send("Person please", labels={"wants_human": True})
+    fake.answers[ArticleGrade] = RuntimeError("LLM down")
+    send("Question", thread="t2")
+    send("", thread="t3")
+    assert search_logs(event="escalated", ticket_id="t1")[0]["reason"] == "Customer asked for a person"
+    assert search_logs(event="error", ticket_id="t2")[0]["agent"] == "knowledge"
+    assert search_logs(event="ticket_rejected")[0]["ticket_id"] == "t3"
+
+
+def test_log_does_not_contain_the_message(send):
+    send("My secret is 12345")
+    assert "12345" not in config.LOG_FILE.read_text()
 
 
 # --- bad input and failures ---
