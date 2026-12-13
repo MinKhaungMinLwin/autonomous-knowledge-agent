@@ -5,13 +5,15 @@ from pydantic import BaseModel, Field
 
 from agentic import llm
 from agentic.agents.common import UNTRUSTED, agent, conversation, last_message, memories_text
+from agentic.logbook import record
 from agentic.state import TicketState
 
 
 class Classification(BaseModel):
     message_type: Literal["request", "small_talk", "unclear"] = Field(
         description="small_talk: greeting, thanks or goodbye with no request. An answer to a question that support "
-        "asked is not small talk, it is a request. "
+        "asked is not small talk, it is a request. A customer who only shares a preference, e.g. 'I prefer weekend "
+        "events', is making small talk. "
         "unclear: a problem is mentioned but it is impossible to tell what it is about, even using the "
         "conversation. request: everything else, including any question, even one unrelated to CultPass."
     )
@@ -46,6 +48,11 @@ class Classification(BaseModel):
         description="True for legal threats, physical safety, suspected fraud or a stolen account, and requests "
         "to delete or export personal data. Ordinary complaints and refund requests are not sensitive."
     )
+    repeat_issue: bool = Field(
+        description="True only if the customer has the same PROBLEM again that an earlier ticket already dealt with, "
+        "e.g. the app crashes again or they cannot log in again. False for repeated questions, bookings or other "
+        "ordinary requests, and if nothing is known from earlier tickets."
+    )
     confirmation: Literal["yes", "no", "different", "none"] = Field(
         description="Only when a change is waiting for confirmation. yes: the latest message clearly agrees to "
         "exactly that change. no: it declines and wants nothing else. different: the customer wants another change "
@@ -55,7 +62,7 @@ class Classification(BaseModel):
         description="A short standalone English question for searching help articles, using the conversation to "
         "fill in what 'it' or 'that' refers to. Keep the specific thing asked about, but for bookings, changes and "
         "lookups name the type of task instead of the event, e.g. 'How to reserve an event', 'How to cancel a "
-        "reservation', 'How to see my reservations'."
+        "reservation', 'How to see my reservations', 'How to find events'."
     )
     tags: list[str] = Field(description="One to three short lower-case topic tags.")
 
@@ -78,6 +85,8 @@ def classifier(state: TicketState) -> dict:
     )).model_dump()
     if not pending:
         result["confirmation"] = "none"
+    if not state.get("memories"):
+        result["repeat_issue"] = False  # there is no earlier ticket it could repeat
     update = {"classification": result}
     if result["confirmation"] == "different":
         # Forget the old change and treat the message as a new request.
@@ -85,4 +94,5 @@ def classifier(state: TicketState) -> dict:
         update["pending_action"] = None
     if result["message_type"] == "request":
         update["clarifications"] = 0
+    record(state["ticket_id"], "classified", "classifier", **{k: v for k, v in result.items() if k != "search_query"})
     return update
