@@ -3,10 +3,7 @@ import os
 from sqlalchemy import create_engine, Engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 from contextlib import contextmanager
-from langchain_core.messages import (
-    SystemMessage,
-    HumanMessage, 
-)
+from langchain_core.messages import HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 
 
@@ -47,27 +44,24 @@ def model_to_dict(instance):
         for column in instance.__table__.columns
     }
 
-def chat_interface(agent:CompiledStateGraph, ticket_id:str):
-    is_first_iteration = False
-    messages = [SystemMessage(content = f"ThreadId: {ticket_id}")]
+def chat_interface(agent: CompiledStateGraph, ticket_id: str, customer_id: str = None, channel: str = "chat"):
+    """Chat with the agent in a loop. Type "quit" to stop.
+
+    ticket_id is the session: use the same one to continue a conversation. customer_id is the CultPass
+    user ID, needed when the ticket is new.
+    """
+    config = {"configurable": {"thread_id": ticket_id}}
     while True:
-        user_input = input("User: ")
-        print("User:", user_input)
-        if user_input.lower() in ["quit", "exit", "q"]:
-            print("Assistant: Goodbye!")
+        try:
+            user_input = input("User: ")
+        except (EOFError, KeyboardInterrupt):
             break
-        messages = [HumanMessage(content=user_input)]
-        if is_first_iteration:
-            messages.append(HumanMessage(content=user_input))
-        trigger = {
-            "messages": messages
-        }
-        config = {
-            "configurable": {
-                "thread_id": ticket_id,
-            }
-        }
-        
-        result = agent.invoke(input=trigger, config=config)
+        if user_input.strip().lower() in ["quit", "exit", "q"]:
+            break
+        print("User:", user_input)
+        ticket = {"messages": [HumanMessage(content=user_input)], "channel": channel}
+        if customer_id:
+            ticket["customer_id"] = customer_id
+        result = agent.invoke(input=ticket, config=config)
         print("Assistant:", result["messages"][-1].content)
-        is_first_iteration = False
+    print("Assistant: Goodbye!")
