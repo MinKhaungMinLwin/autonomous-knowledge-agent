@@ -10,6 +10,7 @@ from agentic.state import new_turn
 REQUEST = {
     "message_type": "request", "category": "subscription", "intent": "information", "urgency": "medium",
     "sentiment": "neutral", "complexity": "simple", "wants_human": False, "sensitive": False,
+    "repeat_issue": False,
     "confirmation": "none", "search_query": "q", "tags": [],
 }
 PENDING = {"tool": "update_subscription"}
@@ -39,6 +40,8 @@ def state(classified=True, **changes):
     (state(message_type="small_talk"), "resolver", 7),
     (state(profile={"is_blocked": True}, category="account_access"), "escalation", 8),
     (state(urgency="critical", complexity="complex"), "escalation", 9),
+    (state(repeat_issue=True, category="technical"), "escalation", 9),
+    (state(repeat_issue=True, category="reservation"), "knowledge", 12),
     (state(channel="social", intent="account_lookup"), "resolver", 10),
     (state(message_type="unclear"), "resolver", 11),
     (state(message_type="unclear", clarifications=1), "escalation", 11),
@@ -55,6 +58,11 @@ def test_rule(ticket, next_step, rule):
 
 def test_blocked_customer_can_still_ask_general_questions():
     assert decide(state(profile={"is_blocked": True}, category="policy")).next_step == "knowledge"
+
+
+def test_repeated_problem_raises_priority():
+    assert ticket_priority({**REQUEST, "urgency": "high"}, None) == "normal"
+    assert ticket_priority({**REQUEST, "urgency": "high", "repeat_issue": True}, None) == "high"
 
 
 def test_question_about_pending_change_is_answered():
