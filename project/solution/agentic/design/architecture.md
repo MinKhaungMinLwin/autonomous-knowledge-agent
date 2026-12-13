@@ -10,6 +10,7 @@ Contents: [Principles](#1-design-principles) · [Pattern](#2-architecture-patter
 2. **No article, no answer.** Factual replies are written only from knowledge base articles and tool results. If neither covers the question, the ticket is escalated.
 3. **Check the account before giving advice.** "I can't log in" has a different answer when the account is blocked. The customer's account status is loaded before any routing happens.
 4. **Nothing changes without a yes.** Tools that modify data run only after the customer confirms the specific action.
+5. **Safety rules live in code, not prompts.** During testing, an LLM told to behave still claimed actions it had not taken. Anything that must never happen is therefore prevented or checked by code.
 
 ## 2. Architecture pattern
 
@@ -51,7 +52,7 @@ The graph is built directly with LangGraph's `StateGraph`. No prebuilt agent or 
 | **Classifier** | Turns the message into structured labels, and rewrites follow-ups as a standalone search query | Conversation, pending action | `classification` | LLM, structured output |
 | **Knowledge agent** | Finds articles and grades how well they cover the question | Classification | `articles`, `coverage` | Embedding search, LLM grading |
 | **Operations agent** | Looks up account data, proposes changes, and runs confirmed ones | Classification, articles, pending action | `tool_results`, `pending_action` | LLM tool calling, MCP tools |
-| **Resolver** | Writes the customer reply from articles and tool results, then scores how well it is supported | Articles, tool results, memory, channel | `draft`, `confidence` | LLM, structured output |
+| **Resolver** | Writes the customer reply from articles and tool results, has it reviewed against that evidence, and corrects it once if needed | Articles, tool results, memory, channel | `draft`, `coverage`, `groundedness`, `confidence` | LLM, structured output (one call writes, another reviews) |
 | **Escalation agent** | Writes the handoff summary for a human and an honest reply for the customer | Whole state | `handoff`, `draft`, `outcome` | LLM, with a template fallback |
 
 Two plain nodes surround the agents. They contain no routing decisions:
@@ -70,11 +71,12 @@ Two plain nodes surround the agents. They contain no routing decisions:
 | `urgency` | `low`, `medium`, `high`, `critical` |
 | `sentiment` | `positive`, `neutral`, `frustrated`, `angry` |
 | `complexity` | `simple`, `moderate`, `complex` |
-| `needs_account_data` | Whether the answer depends on this customer's records, or a change was requested |
+| `intent` | `information`, `account_lookup`, `account_change`, `refund`, `find_events` |
 | `wants_human` | Customer asked for a person |
 | `sensitive` | Legal, safety, fraud or privacy matter |
-| `confirmation` | `yes`, `no` or `none`, when an action is awaiting an answer |
-| `search_query` | Standalone version of the question |
+| `confirmation` | `yes`, `no`, `different` or `none`, when a change is awaiting an answer |
+| `search_query` | Standalone version of the question, used for article search |
+| `tags` | Short topic tags saved on the ticket |
 
 ### Priority
 
@@ -97,19 +99,23 @@ The Supervisor checks these rules in order and takes the first match.
 | 1 | An agent failed, or the step limit was reached | Escalation |
 | 2 | A draft reply exists | Finalize if confidence meets the threshold, otherwise Escalation |
 | 3 | Not classified yet | Classifier |
-| 4 | Customer wants a human, or the matter is sensitive | Escalation |
-| 5 | Small talk, such as "thanks" | Resolver |
-| 6 | Account is blocked, and the category is access, subscription, billing or reservation | Escalation |
-| 7 | Critical urgency and complex | Escalation |
-| 8 | Message is unclear | Resolver asks one clarifying question; Escalation if it is still unclear next time |
-| 9 | Customer answered a pending action and Operations has not run | Operations |
-| 10 | Knowledge has not been searched | Knowledge agent |
-| 11 | No article is relevant enough | Escalation |
-| 12 | Account data is needed and Operations has not run | Operations |
-| 13 | A tool failed, or the action needs human approval | Escalation |
-| 14 | Anything else | Resolver |
+| 4 | The matter is sensitive, or the customer wants a human | Escalation |
+| 5 | A change is waiting for an answer | Operations on yes or no; Resolver asks again if the reply is neither and not a new request |
+| 6 | Operations has finished | Escalation if a tool failed or approval is needed, otherwise Resolver |
+| 7 | Small talk, such as "thanks" | Resolver |
+| 8 | Account is blocked, and the category is access, subscription, billing or reservation | Escalation |
+| 9 | Critical urgency and complex | Escalation |
+| 10 | Account matter on public social media | Resolver asks for a private message |
+| 11 | Message is unclear | Resolver asks one clarifying question; Escalation if it is still unclear next time |
+| 12 | Knowledge has not been searched | Knowledge agent |
+| 13 | No article is relevant enough | Escalation |
+| 14 | Intent is anything other than information | Operations |
+| 15 | Anything else | Resolver |
 
-Knowledge runs before Operations (rule 10 before 12) so that the Operations agent sees the relevant policy before it proposes an action.
+Two parts of the order matter most:
+
+- **Rule 5 comes before rule 7.** "Yes please" looks like small talk. Treated as such, the customer would get a friendly reply while nothing happened.
+- **Rule 12 comes before rule 14.** The Operations agent sees the relevant policy before it proposes a change.
 
 ### Example: an action that needs confirmation
 
@@ -124,11 +130,12 @@ sequenceDiagram
 
     U->>S: "Please cancel my subscription"
     S->>C: classify
-    C-->>S: subscription, needs account data
+    C-->>S: subscription, account_change
     S->>K: search articles
     K-->>S: "How to Cancel or Pause a Subscription"
     S->>O: handle request
-    O-->>S: subscription is active, pending action = cancel
+    O->>O: check only, nothing saved
+    O-->>S: possible, pending action = cancel
     S->>R: write reply
     R-->>U: "Cancelling takes effect at the end of your cycle. Shall I go ahead?"
     Note over U,R: Same thread_id, so the pending action is remembered
@@ -145,27 +152,41 @@ sequenceDiagram
 
 1. **Source.** Articles are read from the `knowledge` table in `udahub.db`, filtered by `account_id` so that one UDA-Hub customer never sees another's content.
 2. **Indexing.** Each article becomes one document: title, tags and content. Articles are short, so they are not split into chunks. Vectors are held in memory and built once per process.
-3. **Search.** The Classifier's `search_query` is embedded, and the four closest articles by cosine similarity are returned. Articles with a similarity under 0.25 are dropped.
-4. **Grading.** The Knowledge agent reads the remaining articles, keeps the ones that help, and gives a `coverage` score from 0 to 1. Similarity alone is not enough: in testing, "Is there parking at the venue?" (no article) scored 0.30, while "Find me something to do in Rio" (has an article) scored 0.27. The 0.25 cutoff therefore removes only clear noise, and grading makes the decision.
+3. **Search.** The account's own name is removed from articles and queries. It appears everywhere, and in testing "I can't log in to my CultPass account" missed the login article because of it. The Classifier's `search_query` is then embedded, and the four closest articles by cosine similarity are returned. Articles with a similarity under 0.25 are dropped.
+4. **Grading.** The Knowledge agent reads the remaining articles, keeps the ones that help, and grades `coverage`. Below 0.5, no article is considered relevant. Similarity alone is not enough: in testing, "Is there parking at the venue?" (no article) scored 0.30, while "Find me something to do in Rio" (has an article) scored 0.27. The 0.25 cutoff therefore removes only clear noise, and grading makes the decision.
 5. **Generation.** The Resolver receives only the kept articles and cites their titles in the state and logs.
 
 ## 6. Confidence and escalation
 
-Two scores from 0 to 1 are combined:
+After the Resolver writes a draft, a second LLM call reviews it and gives two grades:
 
-- **Coverage**: do the articles and tool results answer the question?
-- **Groundedness**: is every statement in the draft supported by them?
+- **Coverage**: does the reply deal with what the customer asked?
+- **Groundedness**: is every statement supported by the articles and tool results?
+
+The LLM grades in words, which is more reliable than asking it for numbers, and code turns them into scores:
+
+| Grade | Coverage | Groundedness |
+|---|---|---|
+| full | 1.0 | 1.0 |
+| mostly | 0.9 | 0.9 |
+| partly | 0.7 | 0.5 |
+| weakly | 0.4 | 0.2 |
+| none | 0.0 | 0.0 |
+
+Groundedness is stricter: a reply that answers part of a question can still help, but one that states something important without support must not be sent.
 
 `confidence = min(coverage, groundedness)`
 
 The lower score is used rather than an average, because a fluent answer to the wrong question and an invented answer to the right one are both failures.
 
-| Ticket | Minimum confidence |
-|---|---|
-| Normal priority | 0.60 |
-| High priority | 0.75 |
+| Ticket | Minimum confidence | Lowest acceptable grade |
+|---|---|---|
+| Normal priority | 0.60 | Coverage partly, groundedness mostly |
+| High priority | 0.75 | Both mostly |
 
-Thresholds live in one configuration file and will be checked against sample tickets. Small talk and clarifying questions make no factual claims, so they are not scored.
+If groundedness is too low, the Resolver gets the unsupported statements back and corrects the draft once. If it still fails, the ticket is escalated.
+
+Small talk and clarifying questions are not scored. Small talk is still reviewed, and if it claims anything unsupported, such as "I've cancelled that", it is replaced with a fixed message saying that nothing has changed. All scores and thresholds are in `agentic/config.py`.
 
 **A human receives** the reason for escalation, a summary of the issue, what was already tried, articles consulted, tool results, priority and a suggested next step. **The customer receives** a short reply saying that a person will take over. It makes no promise about the outcome or timing.
 
@@ -177,7 +198,7 @@ CultPass tools are served by a FastMCP server. Agents never touch `cultpass.db` 
 |---|---|---|
 | `get_customer_profile` | Read | Account status and subscription |
 | `list_reservations` | Read | The customer's reservations with event details |
-| `search_experiences` | Read | Upcoming events and free slots |
+| `search_experiences` | Read | Upcoming events and free slots, with sold-out events marked |
 | `create_reservation` | Write | Book an event, checking slots and quota |
 | `cancel_reservation` | Write | Cancel a booking and release the slot |
 | `update_subscription` | Write | Pause, resume or cancel |
@@ -194,6 +215,11 @@ CultPass tools are served by a FastMCP server. Agents never touch `cultpass.db` 
 
 - The customer ID comes from the ticket and is injected by code. The LLM never sees it as a parameter, so a message such as "cancel Bob's booking" cannot reach Bob's account.
 - The LLM cannot run a write tool. It can only propose one, which is stored as `pending_action`. Code runs it after the customer confirms.
+- A proposed ID must have been returned by a tool in the same run, so an invented ID is refused.
+- Every proposal is first tried with `check_only`, which runs the tool and rolls it back. The customer is never asked to confirm something impossible, and is told the real result, such as whether the experience returns to their quota.
+- A reply about a prepared change must ask for a yes or no. If it does not, a fixed question replaces it.
+- An unanswered change is dropped after two further messages, so a much later "yes" cannot trigger it.
+- Replies on social media are public, so account data is withheld from the Resolver there.
 - CultPass policy requires a support lead to approve refunds, so `request_refund` always leads to escalation.
 
 ## 8. State and memory
@@ -237,10 +263,11 @@ Memories are context, not evidence. They never count as support for a factual cl
 | "I can't log in", blocked account | Classifier → Escalation | Escalated |
 | "I want a refund" | Classifier → Knowledge → Operations → confirmation → Escalation | Request recorded, escalated |
 | "Do you offer corporate plans in Tokyo?" | Classifier → Knowledge → Escalation | Escalated, no article |
+| "When is my next event?" on social media | Classifier → Resolver | Asked to send a private message |
 | "It doesn't work" | Classifier → Resolver | Clarifying question |
 | "Thanks!" | Classifier → Resolver | Courtesy reply |
 
-**Output**: the customer reply, an outcome (`resolved`, `awaiting_customer` or `escalated`), the confidence score, the articles and tools used, and a handoff summary when escalated. The ticket's status, issue type and tags are updated in the database.
+**Output**: the customer reply, an outcome (`resolved`, `awaiting_customer`, `escalated` or `rejected`), the confidence score, the articles and tools used, and a handoff summary when escalated. The ticket's status, issue type and tags are updated in the database, and the handoff is saved as a system message on the ticket. Once escalated, a ticket stays escalated until a person closes it.
 
 ## 10. Error handling
 
@@ -248,7 +275,7 @@ Memories are context, not evidence. They never count as support for a factual cl
 |---|---|
 | Empty message or unknown customer | Rejected by Intake with a clear message; no agents run |
 | LLM or embedding call fails | Retried, then escalated |
-| Tool rejects the input | Structured error returned; the agent can correct itself or escalate |
+| Tool refuses, such as a sold-out event | Structured error returned; the Resolver explains it to the customer |
 | MCP server unavailable | Escalated |
 | LLM fails while escalating | Handoff is built from a template, so escalation always completes |
 | Routing loop | Step limit forces escalation |
@@ -273,8 +300,9 @@ solution/
 ├── agentic/
 │   ├── agents/          one module per agent
 │   ├── design/          this document
-│   ├── tools/           MCP server, client, retrieval, memory
+│   ├── tools/           MCP server and client, article search, ticket storage
 │   ├── config.py        models, thresholds, paths
+│   ├── llm.py           the only place that calls the chat model
 │   ├── state.py         shared graph state
 │   └── workflow.py      builds the graph, exports `orchestrator`
 ├── data/                models, JSONL sources, generated databases
