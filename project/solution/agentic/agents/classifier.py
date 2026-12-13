@@ -20,9 +20,10 @@ class Classification(BaseModel):
     category: Literal[
         "account_access", "subscription", "billing", "reservation", "events", "technical", "policy", "other"
     ] = Field(
-        description="account_access: login, password, blocked account, profile details. "
+        description="account_access: login, password, blocked account, changing name or email. "
         "subscription: plans, pausing, cancelling, quota. billing: payments, invoices, refunds. "
-        "reservation: booking, cancelling or viewing the customer's own bookings. events: finding events. "
+        "reservation: anything about the customer's own bookings, including 'what have I booked?'. "
+        "events: finding events. "
         "technical: app faults. policy: rules, guests, privacy. other: anything else."
     )
     urgency: Literal["low", "medium", "high", "critical"] = Field(
@@ -37,13 +38,19 @@ class Classification(BaseModel):
     intent: Literal["information", "account_lookup", "account_change", "refund", "find_events"] = Field(
         description="What the customer wants support to do. "
         "information: explain something, e.g. 'how do I cancel?', 'what's in my plan?', 'the app crashes'. "
-        "account_lookup: check their own records, e.g. 'what have I booked?', 'how many do I have left?'. "
+        "account_lookup: check their own records, e.g. 'what have I booked?', 'how many do I have left?', 'is my "
+        "subscription active?', 'which plan am I on?'. "
         "account_change: do something for them, e.g. 'cancel my subscription', 'please pause my plan', "
         "'book me the samba night', 'cancel my booking'. "
         "refund: they want money back. "
         "find_events: look for events, e.g. 'anything on in Rio this week?', 'is the museum visit sold out?'."
     )
-    wants_human: bool = Field(description="True only if the customer explicitly asks for a person.")
+    wants_human: bool = Field(
+        description="True only if the customer wants a human INSTEAD OF an automated assistant, e.g. 'connect me with an "
+        "agent', 'I want your manager'. Words like 'someone', 'anybody' or 'nobody' are ordinary ways to ask for help "
+        "or complain, so they are False on their own, e.g. 'could anyone sort out my booking?'. Anger, urgency and "
+        "demands are also False."
+    )
     sensitive: bool = Field(
         description="True for legal threats, physical safety, suspected fraud or a stolen account, and requests "
         "to delete or export personal data. Ordinary complaints and refund requests are not sensitive."

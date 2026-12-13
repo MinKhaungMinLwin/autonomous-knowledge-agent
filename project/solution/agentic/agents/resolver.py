@@ -9,6 +9,8 @@ from agentic.agents.common import UNTRUSTED, agent, conversation, evidence, last
 from agentic.logbook import record
 from agentic.state import TicketState
 
+# Once the data has been shown, the question is answered. "Shall I book one?" does not keep the ticket open.
+LOOKUP_INTENTS = {"account_lookup", "find_events"}
 WRITE_TOOLS = {"create_reservation", "cancel_reservation", "update_subscription", "request_refund"}
 
 CHANNEL_STYLE = {
@@ -45,7 +47,8 @@ class SentenceCheck(BaseModel):
     sentence: int = Field(description="The number of the sentence in the reply.")
     kind: Literal["instruction", "offer", "change_made", "fact", "other"] = Field(
         description="instruction: tells the customer what to do themselves, e.g. 'tap Reactivate in the app'. "
-        "offer: what support can do, or what will happen if the customer agrees, e.g. 'I can cancel it for you'. "
+        "offer: what support can do, or what will happen if the customer agrees, e.g. 'I can cancel it for you', "
+        "'if you confirm, it will be cancelled on 3 May'. "
         "change_made: says that support HAS made a change or is making it now, e.g. 'I've cancelled it', 'you're on the "
         "waiting list', 'your booking is confirmed'. other: a question or polite phrase. fact: any other statement."
     )
@@ -99,6 +102,8 @@ against the evidence.
 - Knowledge base articles are evidence for rules, and for instructions such as where to tap in the app.
 - Tool results are evidence for this customer's account and for events. A refused tool call is evidence that the change \
 is not possible, and for the reason it gives.
+- The change waiting for confirmation is evidence for what support can do once the customer agrees, and for its result. \
+It is not evidence that anything was done already.
 - Notes from earlier tickets are evidence only for what the customer likes and what happened before.
 - Wording may differ from the evidence, as long as the meaning is the same. Prices, dates, numbers and names must match.
 - If one part of a sentence is not supported, the sentence is not supported.
@@ -185,7 +190,9 @@ def resolver(state: TicketState) -> dict:
         draft, groundedness, coverage, confidence = confirmation_question(pending), 1.0, 1.0, 1.0
     return {
         "draft": draft,
-        "asks_customer": reply.asks_customer or bool(pending),
+        "asks_customer": bool(pending) or (
+            reply.asks_customer and state["classification"]["intent"] not in LOOKUP_INTENTS
+        ),
         "groundedness": groundedness,
         "coverage": coverage,
         "confidence": confidence,

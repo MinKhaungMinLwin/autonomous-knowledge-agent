@@ -105,6 +105,15 @@ def quota_used(user: User, month: datetime) -> int:
     )
 
 
+def covers(subscription: Subscription | None, moment: datetime) -> bool:
+    """A cancelled subscription can still be used until its end date."""
+    if subscription is None:
+        return False
+    return subscription.status == "active" or bool(
+        subscription.status == "cancelled" and subscription.ended_at and moment < subscription.ended_at
+    )
+
+
 def next_billing_date(started_at: datetime, now: datetime) -> datetime:
     """The next monthly anniversary of the start date, clamped for short months."""
     year, month = now.year, now.month
@@ -155,7 +164,11 @@ def get_customer_profile(user_id: str) -> dict:
 @db_tool
 def _get_customer_profile(session: Session, user_id: str) -> dict:
     user = find_user(session, user_id)
-    profile = {"user_id": user.user_id, "name": user.full_name, "is_blocked": user.is_blocked, "subscription": None}
+    profile = {
+        "user_id": user.user_id, "name": user.full_name, "is_blocked": user.is_blocked,
+        "can_book_events": not user.is_blocked and covers(user.subscription, datetime.now()),
+        "subscription": None,
+    }
     if subscription := user.subscription:
         used = quota_used(user, datetime.now())
         profile["subscription"] = {
@@ -228,11 +241,7 @@ def _create_reservation(session: Session, user_id: str, experience_id: str) -> d
     if experience is None or experience.when <= datetime.now():
         raise ToolError("NOT_FOUND", "No upcoming event has this ID.")
 
-    # A cancelled subscription can still be used until its end date.
-    covered = subscription.status == "active" or (
-        subscription.status == "cancelled" and subscription.ended_at and experience.when < subscription.ended_at
-    )
-    if not covered:
+    if not covers(subscription, experience.when):
         raise ToolError("SUBSCRIPTION_INACTIVE", f"The subscription is {subscription.status} and does not cover this event.")
     if experience.is_premium and subscription.tier != "premium":
         raise ToolError("PAYMENT_REQUIRED", "This is a premium event. Basic members reserve it in the app, where the extra fee is paid.")

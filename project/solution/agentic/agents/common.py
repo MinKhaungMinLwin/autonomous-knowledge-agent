@@ -66,10 +66,13 @@ def evidence(state: TicketState) -> str:
     if state["channel"] != "social":  # replies there are public
         results.insert(0, {"tool": "get_customer_profile", "result": {"ok": True, "data": state["profile"]}})
     pending = state.get("pending_action")
+    # Operations has just dropped the change, so there is no tool result that shows this.
+    declined = state["operations_done"] and (state.get("classification") or {}).get("confirmation") == "no"
     return (
         f"## Current date and time\n{datetime.now():%A %d %B %Y, %H:%M}\n\n"
         f"## Knowledge base articles\n{articles}\n\n"
         f"## Tool results\n{to_json(results)}\n\n"
         f"## Change waiting for the customer's confirmation (NOT done yet)\n"
         + (f"{pending['summary']}\nResult if the customer says yes: {to_json(pending['preview'])}" if pending else "None")
+        + (f"\n\n## Customer's decision\n{state['operations_note']}" if declined else "")
     )

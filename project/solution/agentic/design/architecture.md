@@ -188,8 +188,9 @@ If a sentence fails, the Resolver gets it back and corrects the draft once. If t
 |---|---|---|
 | Reviewer lists the statements itself | 23 of 24 | 24 of 40 |
 | One verdict per numbered sentence, plus the check in code | 60 of 64 | 120 of 120 |
+| Same, with a prepared change counted as evidence for offers (current) | 32 of 32 | 60 of 60 |
 
-The four rejected correct replies were one refund offer, which now falls back to the fixed question. The second version was measured on two extra scenarios as well. The set is small and was also used to improve the prompts, so these numbers show the direction of the change, not expected accuracy in production.
+The four correct replies rejected by the second version were all one refund offer, which the third version accepts. The second and third versions were measured on two more scenarios than the first, and the second was run twice. The set is small and was also used to improve the prompts, so these numbers show the direction of the change, not expected accuracy in production.
 
 Small talk and clarifying questions are not scored. Small talk is still checked for claims such as "I've cancelled that", and replaced with a fixed message if it contains one. All scores and thresholds are in `agentic/config.py`.
 
@@ -201,7 +202,7 @@ CultPass tools are served by a FastMCP server. Agents never touch `cultpass.db` 
 
 | Tool | Type | Purpose |
 |---|---|---|
-| `get_customer_profile` | Read | Account status and subscription |
+| `get_customer_profile` | Read | Account status, subscription, and whether the customer can book now |
 | `list_reservations` | Read | The customer's reservations with event details |
 | `search_experiences` | Read | Upcoming events and free slots, with sold-out events marked |
 | `create_reservation` | Write | Book an event, checking slots and quota |
@@ -219,6 +220,7 @@ CultPass tools are served by a FastMCP server. Agents never touch `cultpass.db` 
 **Safeguards**
 
 - The customer ID comes from the ticket and is injected by code. The LLM never sees it as a parameter, so a message such as "cancel Bob's booking" cannot reach Bob's account.
+- The LLM is offered write tools only when the customer asked for a change or a refund. In testing, "Is my subscription active?" otherwise led to a proposal to resume it.
 - The LLM cannot run a write tool. It can only propose one, which is stored as `pending_action`. Code runs it after the customer confirms.
 - A proposed ID must have been returned by a tool in the same run, so an invented ID is refused.
 - Every proposal is first tried with `check_only`, which runs the tool and rolls it back. The customer is never asked to confirm something impossible, and is told the real result, such as whether the experience returns to their quota.
@@ -289,6 +291,8 @@ Each memory has an embedding. At the start of every message, Intake recalls the 
 | "When is my next event?" on social media | Classifier → Resolver | Asked to send a private message |
 | "It doesn't work" | Classifier → Resolver | Clarifying question |
 | "Thanks!" | Classifier → Resolver | Courtesy reply |
+
+An answered lookup or event search counts as resolved, even if the reply ends with an offer such as "Shall I book one?".
 
 **Output**: the customer reply, an outcome (`resolved`, `awaiting_customer`, `escalated` or `rejected`), the confidence score, the articles and tools used, and a handoff summary when escalated. The ticket's status, issue type and tags are updated in the database, and the handoff is saved as a system message on the ticket. Once escalated, a ticket stays escalated until a person closes it.
 

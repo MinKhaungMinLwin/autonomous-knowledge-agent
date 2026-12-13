@@ -50,6 +50,13 @@ def test_profile(client):
     assert ok(client.call("get_customer_profile", "blocked"))["is_blocked"] is True
 
 
+@pytest.mark.parametrize("customer, can_book", [
+    ("premium", True), ("basic", True), ("leaving", True), ("paused", False), ("ended", False), ("blocked", False),
+])
+def test_profile_says_whether_the_customer_can_book(client, customer, can_book):
+    assert ok(client.call("get_customer_profile", customer))["can_book_events"] is can_book
+
+
 def test_unknown_customer(client):
     assert error_code(client.call("get_customer_profile", "nobody")) == "NOT_FOUND"
 
