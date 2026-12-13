@@ -61,11 +61,11 @@ def test_reservations_hide_past_unless_asked(client):
     assert everything == {"r-std", "r-soon", "r-past"}
 
 
-def test_search_ignores_accents_and_hides_sold_out(client):
+def test_search_ignores_accents_and_marks_sold_out(client):
     found = ok(client.call("search_experiences", "premium", location="Sao Paulo"))
     assert {e["experience_id"] for e in found} == {"std", "vip"}
-    assert ok(client.call("search_experiences", "premium", query="premiere")) == []
-    assert len(ok(client.call("search_experiences", "premium", query="premiere", include_sold_out=True))) == 1
+    assert ok(client.call("search_experiences", "premium", query="nonexistent")) == []
+    assert ok(client.call("search_experiences", "premium", query="premiere"))[0]["sold_out"] is True
 
 
 # --- reserving ---
