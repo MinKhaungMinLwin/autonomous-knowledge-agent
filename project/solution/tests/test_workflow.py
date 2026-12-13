@@ -70,6 +70,7 @@ class FakeLLM:
 
     def ask_with_tools(self, messages, tools):
         self.tool_prompt = messages[1].text
+        self.tools_offered = {tool["name"] for tool in tools}
         return self.tool_calls.pop(0) if self.tool_calls else AIMessage("All done.")
 
 
@@ -89,7 +90,7 @@ def hub(tmp_path, monkeypatch):
     udahub.Base.metadata.create_all(engine)
     with Session(engine) as s, s.begin():
         s.add(udahub.Account(account_id="cultpass", account_name="CultPass"))
-        for uid in ("premium", "basic", "blocked"):
+        for uid in ("premium", "basic", "blocked", "paused"):
             s.add(udahub.User(user_id=f"hub-{uid}", account_id="cultpass", external_user_id=uid, user_name=uid))
 
     def rows(sql):
@@ -222,6 +223,14 @@ def test_no_drops_the_change(send, fake, cultpass_db):
     assert cultpass_db("select status from reservations where reservation_id='r-std'") == "reserved"
 
 
+def test_reviewer_knows_that_the_customer_declined(send, fake):
+    prepare_cancellation(send, fake)
+    send("No, keep it", labels={**CHANGE, "confirmation": "no"})
+    reviewed = [content for schema, content in fake.asked if schema is Review]
+    assert "The customer declined this change" not in reviewed[0]
+    assert "The customer declined this change" in reviewed[-1]
+
+
 def test_unclear_answer_asks_again_and_old_changes_expire(send, fake):
     prepare_cancellation(send, fake)
     for _ in range(config.PENDING_ACTION_TURNS):
@@ -242,6 +251,29 @@ def test_impossible_change_is_never_offered(send, fake):
     result = send("Resume my plan", labels=CHANGE)
     assert result["pending_action"] is None
     assert result["tool_results"][0]["result"]["error"]["code"] == "INVALID_STATE"
+
+
+def test_a_question_never_prepares_a_change(send, fake):
+    fake.tool_calls = [call("update_subscription", action="resume")]
+    result = send("Is my subscription active?", customer="paused", labels={"intent": "account_lookup"})
+    assert "update_subscription" not in fake.tools_offered
+    assert result["pending_action"] is None and result["tool_results"] == []
+
+    send("Please resume it", customer="paused", labels=CHANGE)
+    assert "update_subscription" in fake.tools_offered
+
+
+@pytest.mark.parametrize("customer, warned", [("paused", True), ("premium", False)])
+def test_event_search_says_when_the_customer_cannot_book(send, customer, warned):
+    result = send("Any events?", customer=customer, labels={"intent": "find_events"})
+    assert ("cannot book now" in result["operations_note"]) is warned
+
+
+@pytest.mark.parametrize("intent, outcome", [("find_events", "resolved"), ("information", "awaiting_customer")])
+def test_offer_after_a_lookup_does_not_keep_the_ticket_open(send, fake, intent, outcome):
+    fake.answers[Reply] = {"message": "There is a museum visit. Shall I book it?", "asks_customer": True}
+    fake.answers[Review]["checks"].append({"sentence": 2, "kind": "other", "evidence": "", "supported": True})
+    assert send("Any events?", labels={"intent": intent})["outcome"] == outcome
 
 
 def test_made_up_id_is_rejected(send, fake):
