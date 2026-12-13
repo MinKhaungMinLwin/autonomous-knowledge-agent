@@ -145,8 +145,8 @@ sequenceDiagram
 
 1. **Source.** Articles are read from the `knowledge` table in `udahub.db`, filtered by `account_id` so that one UDA-Hub customer never sees another's content.
 2. **Indexing.** Each article becomes one document: title, tags and content. Articles are short, so they are not split into chunks. Vectors are held in memory and built once per process.
-3. **Search.** The Classifier's `search_query` is embedded, and the four closest articles by cosine similarity are returned. Articles under a minimum similarity are dropped.
-4. **Grading.** The Knowledge agent reads the remaining articles, keeps the ones that help, and gives a `coverage` score from 0 to 1. Similarity alone is not enough: "Do you sell gift cards?" can sit close to a pricing article that never mentions gift cards.
+3. **Search.** The Classifier's `search_query` is embedded, and the four closest articles by cosine similarity are returned. Articles with a similarity under 0.25 are dropped.
+4. **Grading.** The Knowledge agent reads the remaining articles, keeps the ones that help, and gives a `coverage` score from 0 to 1. Similarity alone is not enough: in testing, "Is there parking at the venue?" (no article) scored 0.30, while "Find me something to do in Rio" (has an article) scored 0.27. The 0.25 cutoff therefore removes only clear noise, and grading makes the decision.
 5. **Generation.** The Resolver receives only the kept articles and cites their titles in the state and logs.
 
 ## 6. Confidence and escalation

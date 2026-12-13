@@ -8,7 +8,7 @@ The design is documented in [agentic/design/architecture.md](agentic/design/arch
 
 - [x] Project scaffold and architecture design
 - [x] Databases and knowledge base
-- [ ] Tools (MCP server and retrieval)
+- [x] Tools (MCP server and retrieval)
 - [ ] Agents and workflow
 - [ ] Long-term memory and logging
 - [ ] End-to-end tests and demonstration
@@ -61,10 +61,17 @@ Neither notebook needs an API key. Running them again resets the data. The datab
 ## Test
 
 ```bash
-python -m pytest
+python -m pytest            # offline, no API key needed
+python -m pytest -m live    # calls the real OpenAI API
 ```
 
-`tests/test_data_setup.py` runs both setup notebooks on a temporary copy, then checks the tables, articles, topic coverage and sample scenarios. It does not touch your databases.
+| File | What it checks |
+|---|---|
+| `tests/test_data_setup.py` | Runs both setup notebooks on a temporary copy, then checks tables, articles, topic coverage and sample scenarios |
+| `tests/test_cultpass_tools.py` | Every CultPass tool through the MCP client: success, business rules, invalid input, access to other customers' data, and outages |
+| `tests/test_knowledge_search.py` | Article ranking, separation between accounts, empty results, and (live) real questions |
+
+Tests use temporary databases and never change yours.
 
 ## Built with
 
