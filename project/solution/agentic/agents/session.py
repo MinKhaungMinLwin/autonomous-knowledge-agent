@@ -7,14 +7,17 @@ from langchain_core.runnables import RunnableConfig
 
 from agentic.config import PENDING_ACTION_TURNS
 from agentic.agents.common import to_json
+from agentic.agents.memory import save_memories
+from agentic.logbook import record
 from agentic.state import TicketState, new_turn
-from agentic.tools import ticket_store
+from agentic.tools import memory_store, ticket_store
 from agentic.tools.cultpass_client import get_client
 
 log = logging.getLogger(__name__)
 
 
-def reject(message: str) -> dict:
+def reject(ticket_id: str, message: str, reason: str) -> dict:
+    record(ticket_id, "ticket_rejected", "intake", reason=reason)
     return {**new_turn(), "outcome": "rejected", "trace": ["intake"], "messages": [AIMessage(message)]}
 
 
@@ -23,7 +26,7 @@ def intake(state: TicketState, config: RunnableConfig) -> dict:
     ticket_id = str(config["configurable"]["thread_id"])
     messages = state.get("messages") or []
     if not messages or not isinstance(messages[-1], HumanMessage) or not messages[-1].text.strip():
-        return reject("I didn't receive a message. How can I help you?")
+        return reject(ticket_id, "I didn't receive a message. How can I help you?", "Empty message")
 
     channel = state.get("channel") or "chat"
     try:
@@ -31,10 +34,13 @@ def intake(state: TicketState, config: RunnableConfig) -> dict:
         ticket = ticket_store.open_ticket(ticket_id, state.get("customer_id"), channel, opened_at)
         ticket_store.add_message(ticket_id, "user", messages[-1].text)
     except ticket_store.TicketError as error:
-        return reject(str(error))
+        return reject(ticket_id, str(error), str(error))
     except Exception:
         log.exception("Ticket %s could not be opened", ticket_id)
-        return reject("Sorry, we have a technical problem and couldn't open your ticket. Please try again later.")
+        return reject(
+            ticket_id, "Sorry, we have a technical problem and couldn't open your ticket. Please try again later.",
+            "Ticket database unavailable",
+        )
 
     update = {**new_turn(), **ticket, "ticket_id": ticket_id, "memories": [], "trace": ["intake"]}
 
@@ -49,6 +55,18 @@ def intake(state: TicketState, config: RunnableConfig) -> dict:
     else:
         update["profile"] = {}
         update["error"] = f"Account lookup failed: {profile['error']['message']}"
+        record(ticket_id, "error", "intake", error=profile["error"]["code"], message=profile["error"]["message"])
+
+    try:
+        update["memories"] = memory_store.recall(ticket["customer_id"], messages[-1].text, current_ticket=ticket_id)
+    except Exception as error:
+        # Memory makes replies better, but a ticket can be handled without it.
+        log.exception("Memories could not be recalled")
+        record(ticket_id, "error", "intake", error=type(error).__name__, message="Memories could not be recalled")
+    record(
+        ticket_id, "ticket_received", "intake", customer_id=ticket["customer_id"], channel=ticket["channel"],
+        turn=sum(isinstance(m, HumanMessage) for m in messages), memories=[m["content"] for m in update["memories"]],
+    )
     return update
 
 
@@ -68,6 +86,18 @@ def finalize(state: TicketState) -> dict:
     except Exception:
         # The customer still gets the reply.
         log.exception("Ticket %s could not be saved", state["ticket_id"])
+        record(state["ticket_id"], "error", "finalize", error="Ticket could not be saved")
+    try:
+        save_memories(state, outcome)
+    except Exception as error:
+        log.exception("Memories could not be saved")
+        record(state["ticket_id"], "error", "finalize", error=type(error).__name__, message="Memories could not be saved")
+    record(
+        state["ticket_id"], "ticket_closed" if outcome != "awaiting_customer" else "awaiting_customer", "finalize",
+        outcome=outcome, confidence=state.get("confidence"), priority=state["priority"],
+        articles=[a["title"] for a in state["articles"]], tools=[r["tool"] for r in state["tool_results"]],
+        path=state["trace"] + ["finalize"],
+    )
     return {
         "outcome": outcome,
         "trace": state["trace"] + ["finalize"],

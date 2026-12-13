@@ -6,6 +6,7 @@ from datetime import datetime
 
 from langchain_core.messages import HumanMessage
 
+from agentic.logbook import record
 from agentic.state import TicketState
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ def agent(name: str):
                 return {**function(state), "trace": trace}
             except Exception as error:
                 log.exception("%s failed", name)
+                record(state.get("ticket_id"), "error", name, error=type(error).__name__, message=str(error)[:300])
                 return {"error": f"{name} failed: {type(error).__name__}", "trace": trace}
 
         return node
@@ -51,7 +53,10 @@ def to_json(value) -> str:
 
 
 def memories_text(state: TicketState) -> str:
-    return "\n".join(f"- ({m['kind']}) {m['content']}" for m in state.get("memories", [])) or "None"
+    """What is known from earlier tickets. Left out on social media, where replies are public."""
+    if state["channel"] == "social":
+        return "None"
+    return "\n".join(f"- {m['kind']}, {m['date']}: {m['content']}" for m in state.get("memories", [])) or "None"
 
 
 def evidence(state: TicketState) -> str:

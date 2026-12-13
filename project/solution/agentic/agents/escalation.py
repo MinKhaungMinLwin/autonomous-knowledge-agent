@@ -6,7 +6,9 @@ from pydantic import BaseModel, Field
 from agentic import llm
 from agentic.agents.common import UNTRUSTED, agent, conversation, last_message, to_json
 from agentic.agents.resolver import CHANNEL_STYLE
+from agentic.logbook import record
 from agentic.state import TicketState
+from agentic.tools.ticket_store import earlier_tickets
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +37,16 @@ FALLBACK_REPLY = (
 )
 
 
+def past_tickets(state: TicketState) -> list[dict]:
+    """A short list for the human agent, who can open the full conversations."""
+    try:
+        tickets = earlier_tickets(state["customer_id"], exclude=state["ticket_id"])
+    except Exception:
+        log.exception("Earlier tickets could not be loaded")
+        return []
+    return [{k: t[k] for k in ("ticket_id", "date", "issue", "status")} for t in tickets]
+
+
 @agent("escalation")
 def escalation(state: TicketState) -> dict:
     c = state.get("classification") or {}
@@ -47,6 +59,8 @@ def escalation(state: TicketState) -> dict:
         "articles_consulted": [a["title"] for a in state["articles"]],
         "tool_results": state["tool_results"],
         "rejected_draft": state["draft"] or None,
+        "known_from_earlier_tickets": [m["content"] for m in state.get("memories", [])],
+        "earlier_tickets": past_tickets(state),
     }
     try:
         result = llm.ask(Handoff, INSTRUCTIONS, (
@@ -63,6 +77,10 @@ def escalation(state: TicketState) -> dict:
             "customer_reply": FALLBACK_REPLY,
         }
     reply = result.pop("customer_reply")
+    record(
+        state["ticket_id"], "escalated", "escalation", reason=state["route_reason"], rule=state["route_rule"],
+        priority=state["priority"], summary=result["summary"],
+    )
     return {
         "handoff": {**facts, **result},
         "draft": reply,
