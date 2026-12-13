@@ -3,10 +3,13 @@
 The LLM can run read tools freely. When it asks for a write tool, nothing is executed: the request is
 stored as `pending_action`, and code runs it only after the customer says yes.
 """
+from datetime import datetime
+
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from agentic import config, llm
 from agentic.agents.common import UNTRUSTED, agent, conversation, evidence, memories_text, to_json
+from agentic.logbook import record
 from agentic.state import TicketState
 from agentic.tools.cultpass_client import get_client
 
@@ -48,14 +51,19 @@ def items(tool_results: list[dict], tool: str, key: str) -> dict[str, dict]:
     }
 
 
+def readable(when: str) -> str:
+    moment = datetime.fromisoformat(when)
+    return f"{moment.day} {moment:%B} at {moment:%H:%M}"
+
+
 def describe_change(tool: str, arguments: dict, tool_results: list[dict]) -> str | None:
     """Describe the change in words, using data from the tools. None means the ID was not looked up first."""
     if tool == "create_reservation":
         event = items(tool_results, "search_experiences", "experience_id").get(arguments.get("experience_id"))
-        return event and f"Reserve '{event['title']}' in {event['location']} on {event['when']}"
+        return event and f"Reserve '{event['title']}' in {event['location']} on {readable(event['when'])}"
     if tool == "cancel_reservation":
         booking = items(tool_results, "list_reservations", "reservation_id").get(arguments.get("reservation_id"))
-        return booking and f"Cancel the reservation for '{booking['title']}' on {booking['when']}"
+        return booking and f"Cancel the reservation for '{booking['title']}' on {readable(booking['when'])}"
     if tool == "update_subscription":
         return f"{str(arguments.get('action', '')).capitalize()} the CultPass subscription"
     return f"Send a refund request to a support lead for review. Reason: {arguments.get('reason')}"
@@ -63,6 +71,17 @@ def describe_change(tool: str, arguments: dict, tool_results: list[dict]) -> str
 
 def refused(tool_results: list[dict]) -> bool:
     return any(r["tool"].startswith("check ") for r in tool_results)
+
+
+def run_tool(state: TicketState, name: str, arguments: dict, check_only: bool = False) -> dict:
+    """Call a tool for the customer on this ticket, and log it."""
+    extra = {"check_only": True} if check_only else {}
+    result = get_client().call(name, state["customer_id"], **{**arguments, **extra})
+    record(
+        state["ticket_id"], "tool_called", "operations", tool=name, arguments=arguments, check_only=check_only,
+        ok=result["ok"], error=result["error"],
+    )
+    return result
 
 
 def human_reason(call: dict) -> str:
@@ -88,7 +107,7 @@ def answer_pending(state: TicketState) -> dict:
         )}
     call = {
         "tool": action["tool"], "arguments": action["arguments"],
-        "result": get_client().call(action["tool"], state["customer_id"], **action["arguments"]),
+        "result": run_tool(state, action["tool"], action["arguments"]),
     }
     outcome = "The customer confirmed and it is done" if call["result"]["ok"] else "The change was refused"
     return {
@@ -102,8 +121,7 @@ def operations(state: TicketState) -> dict:
     if state.get("pending_action") and state["classification"]["confirmation"] != "none":
         return answer_pending(state)
 
-    client = get_client()
-    schemas = client.tool_schemas()
+    schemas = get_client().tool_schemas()
     read_only = {s["name"]: s["read_only"] for s in schemas}
     tools = [{k: s[k] for k in ("name", "description", "parameters")} for s in schemas]
     messages = [
@@ -127,7 +145,7 @@ def operations(state: TicketState) -> dict:
         for call in answer.tool_calls:
             name, arguments = call["name"], call["args"]
             if read_only.get(name, True):
-                result = client.call(name, state["customer_id"], **arguments)
+                result = run_tool(state, name, arguments)
                 results.append({"tool": name, "arguments": arguments, "result": result})
                 reply = to_json(result)
             elif change:
@@ -136,7 +154,7 @@ def operations(state: TicketState) -> dict:
                 reply = "Not prepared: this ID was not returned by a tool. Look it up first."
             else:
                 # Try it without saving, so the customer is never asked to confirm something impossible.
-                check = client.call(name, state["customer_id"], **{**arguments, "check_only": True})
+                check = run_tool(state, name, arguments, check_only=True)
                 if check["ok"]:
                     change = {
                         "tool": name, "arguments": arguments, "summary": summary, "preview": check["data"],

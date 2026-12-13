@@ -1,11 +1,15 @@
 """Resolver: writes the customer reply from the evidence, then checks the reply against it."""
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from agentic import config, llm
 from agentic.agents.common import UNTRUSTED, agent, conversation, evidence, last_message, memories_text
+from agentic.logbook import record
 from agentic.state import TicketState
+
+WRITE_TOOLS = {"create_reservation", "cancel_reservation", "update_subscription", "request_refund"}
 
 CHANNEL_STYLE = {
     "chat": "Chat: two to four short sentences, friendly, no greeting line or signature.",
@@ -26,18 +30,32 @@ NOTHING_CHANGED = (
 
 class Reply(BaseModel):
     message: str = Field(description="The reply to the customer, in the customer's language.")
-    asks_customer: bool = Field(description="True if the reply asks something that must be answered to continue.")
+    asks_customer: bool = Field(description="True only if support cannot continue without an answer. False for offers such as "
+        "'let me know if it helps' or 'anything else?'.")
+
+
+class SmallTalkCheck(BaseModel):
+    claims_action: bool = Field(
+        description="True if the reply says or promises that a booking, subscription, payment, refund or account "
+        "change was made or will be made. Thanking, offering help and noting a preference are not such claims."
+    )
+
+
+class SentenceCheck(BaseModel):
+    sentence: int = Field(description="The number of the sentence in the reply.")
+    kind: Literal["instruction", "offer", "change_made", "fact", "other"] = Field(
+        description="instruction: tells the customer what to do themselves, e.g. 'tap Reactivate in the app'. "
+        "offer: what support can do, or what will happen if the customer agrees, e.g. 'I can cancel it for you'. "
+        "change_made: says that support HAS made a change or is making it now, e.g. 'I've cancelled it', 'you're on the "
+        "waiting list', 'your booking is confirmed'. other: a question or polite phrase. fact: any other statement."
+    )
+    evidence: str = Field(description="The words in the evidence that say this. Empty if there are none.")
+    supported: bool = Field(description="True if the evidence says this, in any wording. Always true for kind other.")
 
 
 class Review(BaseModel):
+    checks: list[SentenceCheck] = Field(description="One check for every numbered sentence of the reply, in order.")
     asks_confirmation: bool = Field(description="True if the reply asks the customer to say yes or no to a change.")
-    unsupported_statements: list[str] = Field(
-        description="Factual statements in the reply that the evidence does not support. Empty if there are none."
-    )
-    groundedness: Literal["full", "mostly", "partly", "weakly", "none"] = Field(
-        description="full: every factual statement is supported. mostly: only a harmless detail is not. "
-        "partly: something that matters is not. weakly or none: most of it is not."
-    )
     coverage: Literal["full", "mostly", "partly", "weakly", "none"] = Field(
         description="Does the reply deal with what the customer asked? full: yes, or it correctly asks for the "
         "confirmation or detail needed to continue, or correctly explains why it is not possible. "
@@ -57,12 +75,14 @@ consequence the articles mention, and ask for a yes or no. Never say it is alrea
 - Say a change was made only if a tool result shows it succeeded.
 - Write dates in a natural form, such as "17 December at 3:54".
 - What is known from earlier tickets may make the reply more personal or avoid repeating advice that failed. It is \
-not evidence for facts.
+not evidence for facts. When you suggest events, put the one that \
+best fits the customer's known preferences first and say why it fits. Never claim a fit that is not there.
 
 {UNTRUSTED}"""
 
 SMALL_TALK = f"""You reply to small talk for CultPass customer support. Answer in one or two warm sentences and offer \
-help if it fits. State no facts about CultPass or the customer's account, and never say that something was done.
+help if it fits. If the customer shared a preference, say that you have noted it. State no other facts about CultPass or \
+the customer's account, and never say that something was done.
 
 {UNTRUSTED}"""
 
@@ -71,23 +91,46 @@ specific question to find out what they need. Give no advice and state no facts.
 
 {UNTRUSTED}"""
 
-REVIEW = f"""You are a strict reviewer of customer support replies. Compare the reply with the evidence. A statement \
-is supported only if the evidence says it or it clearly follows from it. Saying that something was done, or will be \
-done now, is a factual statement and needs a successful tool result for exactly that change. Polite phrases, offers to help and questions \
-are not factual statements.
+CHECK_SMALL_TALK = "You check short, friendly replies from CultPass customer support before they are sent."
+
+REVIEW = f"""You review customer support replies before they are sent. Check every numbered sentence of the reply \
+against the evidence.
+
+- Knowledge base articles are evidence for rules, and for instructions such as where to tap in the app.
+- Tool results are evidence for this customer's account and for events. A refused tool call is evidence that the change \
+is not possible, and for the reason it gives.
+- Notes from earlier tickets are evidence only for what the customer likes and what happened before.
+- Wording may differ from the evidence, as long as the meaning is the same. Prices, dates, numbers and names must match.
+- If one part of a sentence is not supported, the sentence is not supported.
 
 {UNTRUSTED}"""
 
 
 def confirmation_question(pending: dict) -> str:
-    return f"Just to check before I change anything: {pending['summary']}. Shall I go ahead? (yes or no)"
+    return f"Just to check before I change anything. {pending['summary']}. Shall I go ahead? (yes or no)"
+
+
+def split_sentences(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r"(?<=[.!?])\s+|\n+", text) if re.search(r"\w", part)]
 
 
 def review_reply(state: TicketState, reply: str) -> Review:
+    numbered = "\n".join(f"{i}. {s}" for i, s in enumerate(split_sentences(reply), start=1))
     return llm.ask(Review, REVIEW, (
-        f"{evidence(state)}\n\n## Conversation\n{conversation(state)}\n\n"
-        f"## Customer's latest message\n{last_message(state)}\n\n## Reply to review\n{reply}"
+        f"# Evidence\n{evidence(state)}\n\n## Notes from earlier tickets\n{memories_text(state)}\n\n"
+        f"# Conversation\n{conversation(state)}\n\n# Reply to check\n{numbered}"
     ))
+
+
+def unsupported(review: Review, reply: str, tool_results: list[dict]) -> list[str]:
+    """The sentences that must not be sent.
+
+    Whether a change was really made is not left to the LLM: there must be a successful write tool call.
+    A sentence the reviewer skipped counts as unsupported.
+    """
+    change_made = any(r["tool"] in WRITE_TOOLS and r["result"]["ok"] for r in tool_results)
+    passed = {c.sentence for c in review.checks if c.supported and (c.kind != "change_made" or change_made)}
+    return [s for i, s in enumerate(split_sentences(reply), start=1) if i not in passed]
 
 
 @agent("resolver")
@@ -104,7 +147,8 @@ def resolver(state: TicketState) -> dict:
             reply = llm.ask(Reply, CLARIFY, f"Style: {style}\n\nConversation:\n{conversation(state)}")
             return {"draft": reply.message, "asks_customer": True, "clarifications": state.get("clarifications", 0) + 1}
         reply = llm.ask(Reply, SMALL_TALK, f"Style: {style}\n\nConversation:\n{conversation(state)}")
-        if review_reply(state, reply.message).unsupported_statements:
+        check = llm.ask(SmallTalkCheck, CHECK_SMALL_TALK, f"Reply to check:\n{reply.message}")
+        if check.claims_action:
             # For example "I'll cancel that now", when nothing was prepared.
             return {"draft": NOTHING_CHANGED, "asks_customer": True}
         return {"draft": reply.message, "asks_customer": False}
@@ -119,18 +163,26 @@ def resolver(state: TicketState) -> dict:
     for _ in range(config.MAX_DRAFTS):
         reply = llm.ask(Reply, WRITE, request + correction)
         review = review_reply(state, reply.message)
-        groundedness = config.GROUNDEDNESS_GRADES[review.groundedness]
+        problems = unsupported(review, reply.message, state["tool_results"])
+        groundedness = 1.0 - len(problems) / max(len(split_sentences(reply.message)), 1)
+        if problems:
+            groundedness = round(min(groundedness, config.MAX_UNSUPPORTED_SCORE), 2)
         coverage = config.COVERAGE_GRADES[review.coverage]
         confidence = min(groundedness, coverage)
+        record(
+            state["ticket_id"], "reply_drafted", "resolver", confidence=confidence, groundedness=groundedness,
+            coverage=coverage, unsupported_statements=problems,
+        )
         if groundedness >= config.MIN_CONFIDENCE:
             break
         correction = (
             f"\n\n## Your previous draft was rejected\n{reply.message}\n\nThese statements are not supported, so "
-            "leave them out or correct them:\n" + "\n".join(f"- {s}" for s in review.unsupported_statements)
+            "leave them out or correct them:\n" + "\n".join(f"- {s}" for s in problems)
         )
     draft, pending = reply.message, state.get("pending_action")
-    if pending and state["operations_done"] and not review.asks_confirmation:
-        draft = confirmation_question(pending)  # a prepared change must always end in a clear question
+    if pending and state["operations_done"] and (problems or not review.asks_confirmation):
+        # A prepared change must end in a clear question. This one is built from tool data, so it is always correct.
+        draft, groundedness, coverage, confidence = confirmation_question(pending), 1.0, 1.0, 1.0
     return {
         "draft": draft,
         "asks_customer": reply.asks_customer or bool(pending),

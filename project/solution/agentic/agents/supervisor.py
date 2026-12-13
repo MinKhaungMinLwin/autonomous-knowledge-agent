@@ -8,9 +8,12 @@ from typing import NamedTuple
 
 from agentic import config
 from agentic.agents.common import agent
+from agentic.logbook import record
 from agentic.state import TicketState
 
 BLOCKED_CATEGORIES = {"account_access", "subscription", "billing", "reservation"}
+# The articles say to escalate these when the usual advice did not help.
+PERSISTENT_CATEGORIES = {"technical", "account_access"}
 PRIVATE_INTENTS = {"account_lookup", "account_change", "refund"}
 URGENCY_POINTS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
@@ -22,9 +25,10 @@ class Route(NamedTuple):
 
 
 def ticket_priority(classification: dict, opened_at: str | None, now: datetime | None = None) -> str:
-    """Combine what the ticket says (urgency, sentiment) with its metadata (age)."""
+    """Combine what the ticket says (urgency, sentiment), the customer's history and the ticket's age."""
     points = URGENCY_POINTS[classification["urgency"]]
     points += classification["sentiment"] == "angry"
+    points += classification["repeat_issue"]
     if opened_at:
         age = (now or datetime.now()) - datetime.fromisoformat(opened_at)
         points += age > timedelta(hours=config.OLD_TICKET_HOURS)
@@ -73,6 +77,8 @@ def decide(state: TicketState) -> Route:
         return Route("escalation", 8, "Account is blocked")
     if c["urgency"] == "critical" and c["complexity"] == "complex":
         return Route("escalation", 9, "Critical and complex")
+    if c["repeat_issue"] and c["category"] in PERSISTENT_CATEGORIES:
+        return Route("escalation", 9, "The same problem is back after earlier advice")
     if state["channel"] == "social" and c["intent"] in PRIVATE_INTENTS:
         return Route("resolver", 10, "Account matter on a public channel, move to a private message")
     if c["message_type"] == "unclear":
@@ -94,4 +100,8 @@ def supervisor(state: TicketState) -> dict:
     if state.get("classification"):
         update["priority"] = ticket_priority(state["classification"], state.get("opened_at"))
     route = decide({**state, **update})
+    record(
+        state["ticket_id"], "routed", "supervisor", next_step=route.next_step, rule=route.rule, reason=route.reason,
+        priority=update.get("priority", state["priority"]), step=update["steps"],
+    )
     return {**update, "next_step": route.next_step, "route_rule": route.rule, "route_reason": route.reason}
