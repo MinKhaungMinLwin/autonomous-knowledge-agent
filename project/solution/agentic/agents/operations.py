@@ -123,7 +123,11 @@ def operations(state: TicketState) -> dict:
 
     schemas = get_client().tool_schemas()
     read_only = {s["name"]: s["read_only"] for s in schemas}
-    tools = [{k: s[k] for k in ("name", "description", "parameters")} for s in schemas]
+    may_change = state["classification"]["intent"] in CHANGE_INTENTS
+    # "Is my subscription active?" must not end in an offer to change it, so questions get read tools only.
+    tools = [
+        {k: s[k] for k in ("name", "description", "parameters")} for s in schemas if s["read_only"] or may_change
+    ]
     messages = [
         SystemMessage(INSTRUCTIONS),
         HumanMessage(
@@ -137,7 +141,7 @@ def operations(state: TicketState) -> dict:
         answer = llm.ask_with_tools(messages, tools)
         messages.append(answer)
         if not answer.tool_calls:
-            if state["classification"]["intent"] in CHANGE_INTENTS and not reminded and not refused(results):
+            if may_change and not reminded and not refused(results):
                 reminded = True
                 messages.append(HumanMessage(REMINDER))
                 continue
@@ -148,6 +152,8 @@ def operations(state: TicketState) -> dict:
                 result = run_tool(state, name, arguments)
                 results.append({"tool": name, "arguments": arguments, "result": result})
                 reply = to_json(result)
+            elif not may_change:
+                reply = "Not prepared: the customer did not ask for a change."
             elif change:
                 reply = "Not prepared: only one change at a time."
             elif not (summary := describe_change(name, arguments, results)):
@@ -172,6 +178,12 @@ def operations(state: TicketState) -> dict:
         note = f"Ask the customer to confirm: {change['summary']}"
     else:
         note = f"No change is prepared, so do not offer one. {messages[-1].text}"
+        if state["classification"]["intent"] == "find_events" and not state["profile"].get("can_book_events"):
+            status = (state["profile"].get("subscription") or {}).get("status", "missing")
+            note += (
+                f"\nThis customer cannot book now, because their subscription is {status}. Tell them that booking needs "
+                "an active subscription. Do not ask whether they want to book."
+            )
     return {
         "operations_done": True,
         "operations_note": note,
