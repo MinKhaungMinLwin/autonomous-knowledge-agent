@@ -8,8 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     UniqueConstraint
 )
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy.orm.decl_api import DeclarativeBase
 from sqlalchemy.sql import func
 
@@ -121,3 +120,18 @@ class Knowledge(Base):
 
     def __repr__(self):
         return f"<Knowledge(article_id='{self.article_id}', title='{self.title}')>"
+
+
+class CustomerMemory(Base):
+    """Long-term memory: one short fact about a customer, kept across sessions."""
+    __tablename__ = 'customer_memories'
+    memory_id = Column(String, primary_key=True)
+    user_id = Column(String, ForeignKey('users.user_id'), nullable=False, index=True)
+    ticket_id = Column(String, ForeignKey('tickets.ticket_id'), nullable=True)
+    kind = Column(String, nullable=False)  # "resolution" or "preference"
+    content = Column(Text, nullable=False)
+    embedding = Column(Text)  # JSON list of floats, used for semantic recall
+    created_at = Column(DateTime, default=func.now())
+
+    def __repr__(self):
+        return f"<CustomerMemory(user_id='{self.user_id}', kind='{self.kind}', content='{self.content}')>"
